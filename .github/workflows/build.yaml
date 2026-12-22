@@ -470,10 +470,9 @@ jobs:
             keytool -genkeypair -v -keystore android/app/keystore.jks -storetype JKS -keyalg RSA -keysize 2048 -validity 10000 -alias "$ALIAS" -storepass "$SPASS" -keypass "$KPASS" -dname "CN=FlClashWARP, O=FlClash, C=CN"
           fi
           chmod 600 android/app/keystore.jks
-          printf 'keyAlias=%s
-storePassword=%s
-keyPassword=%s
-' "$ALIAS" "$SPASS" "$KPASS" >> android/local.properties
+          echo "keyAlias=$ALIAS" >> android/local.properties
+          echo "storePassword=$SPASS" >> android/local.properties
+          echo "keyPassword=$KPASS" >> android/local.properties
       - name: Setup Gradle
         if: startsWith(matrix.platform,'android')
         uses: gradle/actions/setup-gradle@v6
