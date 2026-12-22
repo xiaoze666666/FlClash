@@ -5,6 +5,7 @@ import 'package:fl_clash/bootstrap.dart';
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/common/window.dart';
 import 'package:fl_clash/enum/enum.dart';
+import 'package:fl_clash/features/warp_optimizer/warp_speed_optimizer.dart';
 import 'package:fl_clash/l10n/l10n.dart';
 import 'package:fl_clash/manager/hotkey_manager.dart';
 import 'package:fl_clash/manager/manager.dart';
@@ -76,6 +77,8 @@ class ApplicationState extends ConsumerState<Application> {
         exit(0);
       }
       _autoUpdateProfilesTask();
+      WarpSpeedOptimizer.instance.startPeriodic(ref);
+      WarpSpeedOptimizer.instance.schedule(ref, reason: 'startup', delay: const Duration(seconds: 8));
       _initLink();
       if (!developerBuild) {
         unawaited(app?.initShortcuts());
@@ -131,6 +134,7 @@ class ApplicationState extends ConsumerState<Application> {
       ref.read(routeTrackerProvider.notifier).bumpHostEpoch();
     }
     _preHasVpn = state.vpn;
+    WarpSpeedOptimizer.instance.schedule(ref, reason: 'network-change', force: true);
     // Android's NetworkObserver tells the Core about a new network itself.
     if (system.isDesktop) {
       debouncer.call(
@@ -208,6 +212,7 @@ class ApplicationState extends ConsumerState<Application> {
   void dispose() {
     linkManager.destroy();
     _autoUpdateProfilesTaskTimer?.cancel();
+    WarpSpeedOptimizer.instance.dispose();
     super.dispose();
   }
 }
