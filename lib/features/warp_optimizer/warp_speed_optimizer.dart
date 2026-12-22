@@ -7,7 +7,7 @@ import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/providers.dart';
-import 'package:fl_clash/ui/ui.dart';
+import 'package:prism_ui/banner.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 class _AwgPreset {
@@ -295,7 +295,10 @@ class WarpSpeedOptimizer {
       );
       if (firstPick != null) {
         _lastSelected = firstPick.name;
-        _notify(_formatSelectedBanner(firstPick));
+        _notify(
+          _formatSelectedBanner(firstPick),
+          level: BannerLevel.success,
+        );
         return;
       }
 
@@ -333,7 +336,10 @@ class WarpSpeedOptimizer {
           );
           if (pick != null) {
             _lastSelected = pick.name;
-            _notify(_formatSelectedBanner(pick));
+            _notify(
+              _formatSelectedBanner(pick),
+              level: BannerLevel.success,
+            );
             return;
           }
         }
@@ -712,10 +718,11 @@ class WarpSpeedOptimizer {
       String? currentPort;
 
       void flush() {
-        if (currentName != null &&
-            currentServer != null &&
-            currentPort != null) {
-          result[currentName!] = '$currentServer:$currentPort';
+        final name = currentName;
+        final server = currentServer;
+        final port = currentPort;
+        if (name != null && server != null && port != null) {
+          result[name] = '$server:$port';
         }
         currentName = null;
         currentServer = null;
@@ -977,7 +984,7 @@ class WarpSpeedOptimizer {
       if (inProxies && warpHeaderRe.hasMatch(line)) {
         flushWarpBlock();
         inWarpBlock = true;
-        final leading = warpHeaderRe.firstMatch(line)!.group(1) ?? '  ';
+        final leading = warpHeaderRe.firstMatch(line)?.group(1) ?? '  ';
         blockIndent = '$leading  ';
         out.add(line);
         continue;
@@ -1408,7 +1415,7 @@ class WarpSpeedOptimizer {
       queryParameters: {'bytes': '$_streamRequestBytes'},
     );
 
-    final workers = List.generate(_speedStreams, (_) async {
+    final workers = List<Future<void>>.generate(_speedStreams, (_) async {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 4);
       client.findProxy = (_) => 'PROXY 127.0.0.1:$mixedPort';
@@ -1483,7 +1490,7 @@ class WarpSpeedOptimizer {
       return (steady[mid - 1] + steady[mid]) / 2.0;
     } finally {
       closeAll();
-      unawaited(Future.wait(workers).catchError((Object _) => <void>[]));
+      unawaited(Future.wait<void>(workers).then((_) {}, onError: (_) {}));
     }
   }
 

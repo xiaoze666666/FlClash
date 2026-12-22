@@ -72,6 +72,16 @@ class ApplicationState extends ConsumerState<Application>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     SystemNavigator.setFrameworkHandlesBack(true);
+    ref.listenManual(isStartProvider, (prev, next) {
+      if (prev == false && next == true) {
+        WarpSpeedOptimizer.instance.schedule(
+          ref,
+          reason: 'start',
+          delay: const Duration(seconds: 3),
+          force: true,
+        );
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((timeStamp) async {
       if (globalState.navigatorKey.currentContext != null) {
         await bootstrap.attach();
@@ -80,16 +90,6 @@ class ApplicationState extends ConsumerState<Application>
       }
       _autoUpdateProfilesTask();
       WarpSpeedOptimizer.instance.startPeriodic(ref);
-      ref.listenManual(isStartProvider, (prev, next) {
-        if (prev == false && next == true) {
-          WarpSpeedOptimizer.instance.schedule(
-            ref,
-            reason: 'start',
-            delay: const Duration(seconds: 3),
-            force: true,
-          );
-        }
-      });
       WarpSpeedOptimizer.instance.schedule(
         ref,
         reason: 'startup',
