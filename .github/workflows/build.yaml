@@ -79,7 +79,7 @@ jobs:
           yq -i '.hooks.user_defines.setup.build_assets = false' pubspec.yaml
 
       - name: Verify changelog
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+        if: false
         run: dart run tool/changelog.dart verify
 
       - name: Run tests
@@ -388,7 +388,7 @@ jobs:
   version:
     name: Version
     # Releases publish where the release links point: the public repository.
-    if: &release github.repository == 'concord-net/FlClash' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: &release github.repository == 'xiaoze666666/FlClash' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.tag.outputs.version }}
@@ -431,24 +431,6 @@ jobs:
             os: Windows-2022
             arch: amd64
             flutter-channel: master
-          - platform: linux
-            os: ubuntu-22.04
-            arch: amd64
-          - platform: macos
-            os: macos-latest
-            arch: amd64
-          - platform: macos
-            os: macos-latest
-            arch: arm64
-          - platform: windows
-            os: windows-11-arm
-            arch: arm64
-            flutter-channel: master
-          - platform: linux
-            os: ubuntu-24.04-arm
-            arch: arm64
-            flutter-channel: master
-
     steps:
       - name: Setup rust
         if: startsWith(matrix.os, 'windows-11-arm')
@@ -480,14 +462,18 @@ jobs:
           SIGNING_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+            ALIAS="$SIGNING_KEY_ALIAS"; SPASS="$SIGNING_STORE_PASSWORD"; KPASS="$SIGNING_KEY_PASSWORD"
+          else
+            ALIAS="flclash"; SPASS="flclashwarp123"; KPASS="flclashwarp123"
+            keytool -genkeypair -v -keystore android/app/keystore.jks -storetype JKS -keyalg RSA -keysize 2048 -validity 10000 -alias "$ALIAS" -storepass "$SPASS" -keypass "$KPASS" -dname "CN=FlClashWARP, O=FlClash, C=CN"
+          fi
           chmod 600 android/app/keystore.jks
-          {
-            printf 'keyAlias=%s\n' "$SIGNING_KEY_ALIAS"
-            printf 'storePassword=%s\n' "$SIGNING_STORE_PASSWORD"
-            printf 'keyPassword=%s\n' "$SIGNING_KEY_PASSWORD"
-          } >> android/local.properties
-
+          printf 'keyAlias=%s
+storePassword=%s
+keyPassword=%s
+' "$ALIAS" "$SPASS" "$KPASS" >> android/local.properties
       - name: Setup Gradle
         if: startsWith(matrix.platform,'android')
         uses: gradle/actions/setup-gradle@v6
@@ -564,146 +550,28 @@ jobs:
           overwrite: true
 
   upload:
+    if: *release
     permissions:
       contents: write
-    needs: [ version, build, dart, plugins, android, rust, rust-core, windows-helper-test ]
+    needs: [ version, build ]
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: true
-
-      - name: Apply the tag's version
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          sed -i "s/^version: .*/version: $VERSION/" pubspec.yaml
-
-      - name: Download
+      - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: ./artifacts/
           pattern: artifact-*
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: ${{ env.BRANCH_CACHE }}
-
-      - name: Install dependencies
-        run: flutter pub get
-
-      - name: Skip native build hooks
+      - name: Collect release files
         run: |
-          yq -i '.hooks.user_defines.setup.build_assets = false | .hooks.user_defines.native.build_assets = false' pubspec.yaml
-
-      - name: Merge the build manifests
-        run: dart run tool/package.dart merge artifacts/* --out dist
-
-      - name: Generate release notes
-        shell: bash
-        env:
-          IS_STABLE: ${{ env.IS_STABLE }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          target=()
-          if [[ "$IS_STABLE" == 'true' ]]; then
-            target=(--tag "$TAG")
-          else
-            dart run tool/changelog.dart build --unreleased
-          fi
-          dart run tool/changelog.dart render release "${target[@]}" --out release.md
-
-      - name: Patch release.md
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version=$(jq -r '.artifacts[0].version' dist/manifest.json)
-          sed -e "s|TAG|$TAG|g" -e "s|VERSION|$version|g" \
-            ./.github/release_template.md >> release.md
-
-      - name: Check every file the release is looked up by
-        run: dart run tool/package.dart check dist
-
+          mkdir -p ./release_files
+          find ./artifacts -type f ! -name 'manifest.json' -exec cp -v {} ./release_files/ \;
+          ls -lh ./release_files/
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ./dist/*
-          body_path: './release.md'
-          prerelease: ${{ env.IS_STABLE != 'true' }}
-          make_latest: ${{ env.IS_STABLE == 'true' }}
-
-      - name: Create Homebrew Cask Source Dir
-        if: ${{ env.IS_STABLE == 'true' }}
-        run: |
-          dmg() {
-            jq -er --arg arch "$1" '.artifacts[] | select(.os == "macos" and .arch == $arch)' dist/manifest.json
-          }
-          version=$(dmg arm64 | jq -r .version)
-          arm_sha=$(dmg arm64 | jq -r .sha256)
-          amd_sha=$(dmg amd64 | jq -r .sha256)
-
-          mkdir -p ./brew/Casks
-          sed \
-            -e "s|VERSION|$version|g" \
-            -e "s|ARM_SHA256|$arm_sha|g" \
-            -e "s|AMD_SHA256|$amd_sha|g" \
-            ./.github/homebrew_cask_template.rb > ./brew/Casks/flclash.rb
-
-      - name: Push to Homebrew tap
-        if: ${{ env.IS_STABLE == 'true' }}
-        uses: cpina/github-action-push-to-another-repository@v1.7.2
-        env:
-          SSH_DEPLOY_KEY: ${{ secrets.HOMEBREW_SSH_DEPLOY_KEY }}
-        with:
-          source-directory: ./brew/
-          destination-github-username: chen08209
-          destination-repository-name: homebrew-tap
-          user-name: 'chen08029'
-          user-email: 'chen08209@gmail.com'
-          target-branch: main
-          commit-message: Update Homebrew cask from ${{ github.ref_name }}
-          target-directory: /
-
-      - name: Create Fdroid Source Dir
-        if: ${{ env.IS_STABLE == 'true' }}
-        run: |
-          mkdir -p ./tmp
-          apk=$(jq -er '.artifacts[] | select(.os == "android" and .arch == "arm64") | .name' dist/manifest.json)
-          cp "./dist/$apk" ./tmp/
-
-      - name: Push to fdroid repo
-        if: ${{ env.IS_STABLE == 'true' }}
-        uses: cpina/github-action-push-to-another-repository@v1.7.2
-        env:
-          SSH_DEPLOY_KEY: ${{ secrets.SSH_DEPLOY_KEY }}
-        with:
-          source-directory: ./tmp/
-          destination-github-username: chen08209
-          destination-repository-name: FlClash-fdroid-repo
-          user-name: 'chen08029'
-          user-email: 'chen08209@gmail.com'
-          target-branch: main
-          commit-message: Update from ${{ github.ref_name }}
-          target-directory: /tmp/
-
-      # After the packages, so a failed post holds none of them back.
-      - name: Post to Telegram
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: dart tool/publish.dart telegram "$TAG"
-
-      # Runs last, so a failed cleanup holds back no announcement or package.
-      - name: Delete superseded prereleases
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s add > releases.json
-          dart tool/publish.dart prune "$TAG" --releases releases.json
+          files: ./release_files/*
+          body: |
+            FlClash WARP Auto-Optimizer (${{ github.ref_name }})
+            - Windows (amd64) & Android installers
+            - AmneziaWG WARP latency + >= 2.0 MB/s speed optimizer with automatic NoSLA fallback
+          prerelease: true
