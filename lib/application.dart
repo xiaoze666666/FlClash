@@ -78,7 +78,11 @@ class ApplicationState extends ConsumerState<Application> {
       }
       _autoUpdateProfilesTask();
       WarpSpeedOptimizer.instance.startPeriodic(ref);
-      WarpSpeedOptimizer.instance.schedule(ref, reason: 'startup', delay: const Duration(seconds: 8));
+      WarpSpeedOptimizer.instance.schedule(
+        ref,
+        reason: 'startup',
+        delay: const Duration(seconds: 8),
+      );
       _initLink();
       if (!developerBuild) {
         unawaited(app?.initShortcuts());
@@ -134,7 +138,11 @@ class ApplicationState extends ConsumerState<Application> {
       ref.read(routeTrackerProvider.notifier).bumpHostEpoch();
     }
     _preHasVpn = state.vpn;
-    WarpSpeedOptimizer.instance.schedule(ref, reason: 'network-change', force: true);
+    WarpSpeedOptimizer.instance.schedule(
+      ref,
+      reason: 'network-change',
+      force: true,
+    );
     // Android's NetworkObserver tells the Core about a new network itself.
     if (system.isDesktop) {
       debouncer.call(
