@@ -146,15 +146,17 @@ class ApplicationState extends ConsumerState<Application>
       'connectivityChanged wifi: ${state.wifi} vpn: ${state.vpn}',
     );
     unawaited(ref.read(systemActionProvider.notifier).updateLocalIp());
-    if (_preHasVpn == state.vpn) {
+    final uplinkChanged = _preHasVpn == state.vpn;
+    if (uplinkChanged) {
       ref.read(routeTrackerProvider.notifier).bumpHostEpoch();
+      WarpSpeedOptimizer.instance.schedule(
+        ref,
+        reason: 'network-change',
+        delay: const Duration(seconds: 3),
+        force: true,
+      );
     }
     _preHasVpn = state.vpn;
-    WarpSpeedOptimizer.instance.schedule(
-      ref,
-      reason: 'network-change',
-      force: true,
-    );
     // Android's NetworkObserver tells the Core about a new network itself.
     if (system.isDesktop) {
       debouncer.call(
@@ -228,7 +230,6 @@ class ApplicationState extends ConsumerState<Application>
     );
   }
 
-  @override
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     WarpSpeedOptimizer.instance.setAppResumed(

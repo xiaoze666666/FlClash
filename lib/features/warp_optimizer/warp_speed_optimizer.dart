@@ -48,25 +48,27 @@ class WarpSpeedOptimizer {
 
   // Ported from Lumina Android (xehn-android/engine/warp/endpoint_speed.go & speedprobe.go):
   // - Floor: >= 2.0 MB/s (16 Mbps); otherwise scan pools or fallback to VPS.
-  // - Early stop: >= 4.0 MB/s (32 Mbps) AND APAC low-latency tier.
-  // - 4 concurrent streams, 800ms warmup, 2000ms window with 250ms ticks (drop first 2 ticks, median).
+  // - Early stop: >= 3.0 MB/s AND APAC low-latency tier (avoids prolonged probing on startup).
+  // - 2 concurrent streams, 500ms warmup, 1500ms window with 250ms ticks (minimal bufferbloat).
   static const double minSpeedMBps = 2.0;
-  static const double goodEnoughMBps = 4.0;
+  static const double goodEnoughMBps = 3.0;
   static const double plentySpeedMBps = 5.0;
   static const int lowLatencyRttMs = 120;
-  static const int apacMaxRttMs = 135;
+  static const int apacMaxRttMs = 145;
   static const int targetTunMtu = 1280;
   static const String targetCongestion = 'bbr';
 
-  static const int _speedStreams = 4;
-  static const int _streamRequestBytes = 32 * 1024 * 1024;
-  static const Duration _warmupDuration = Duration(milliseconds: 800);
-  static const Duration _sampleWindow = Duration(milliseconds: 2000);
+  static const int _speedStreams = 2;
+  static const int _streamRequestBytes = 16 * 1024 * 1024;
+  static const Duration _warmupDuration = Duration(milliseconds: 500);
+  static const Duration _sampleWindow = Duration(milliseconds: 1500);
   static const Duration _sampleTick = Duration(milliseconds: 250);
-  static const Duration delayTimeout = Duration(milliseconds: 3500);
+  static const Duration delayTimeout = Duration(milliseconds: 2500);
   static const Duration periodicInterval = Duration(minutes: 15);
   static const Duration rescanCooldown = Duration(minutes: 20);
   static const Duration _endpointCooldownTtl = Duration(minutes: 30);
+  static const Duration _verifiedCacheTtl = Duration(minutes: 10);
+  static const Duration _minRunGap = Duration(seconds: 25);
 
   // Ported from Lumina Android (xehn-android/engine/warp/pools.go):
   // 18 Cloudflare WARP IPv4 /24 pools ordered by CN -> APAC (SIN/HKG/NRT) hit rate.
@@ -132,13 +134,7 @@ class WarpSpeedOptimizer {
       jmax: 48,
       i1: '<b 0xc00000000108><r 8><b 0x00><r 16>',
     ),
-    _AwgPreset(
-      name: 'junk',
-      jc: 3,
-      jmin: 16,
-      jmax: 64,
-      i1: '',
-    ),
+    _AwgPreset(name: 'junk', jc: 3, jmin: 16, jmax: 64, i1: ''),
   ];
 
   static const List<({String ip, int port})> _seedEndpoints = [
@@ -155,6 +151,11 @@ class WarpSpeedOptimizer {
   int _awgPresetIndex = 0;
   DateTime? _lastRunAt;
   DateTime? _lastRescanAt;
+  DateTime? _suppressNetworkUntil;
+  DateTime? _lastVerifiedAt;
+  String? _lastVerifiedEndpoint;
+  double _lastVerifiedSpeedMBps = 0;
+  String _lastVerifiedColo = '';
   String? _lastSelected;
   String? _lastStatusSummary;
   ({String text, BannerLevel level})? _pendingBanner;
@@ -242,10 +243,21 @@ class WarpSpeedOptimizer {
   }) async {
     _lastRef = ref;
     if (_running) return;
+    final now = DateTime.now();
+    if (reason == 'network-change' &&
+        _suppressNetworkUntil != null &&
+        now.isBefore(_suppressNetworkUntil!)) {
+      return;
+    }
+    if (reason != 'manual' &&
+        _lastRunAt != null &&
+        now.difference(_lastRunAt!) < _minRunGap) {
+      return;
+    }
     if (!force &&
         reason == 'periodic' &&
         _lastRunAt != null &&
-        DateTime.now().difference(_lastRunAt!) < const Duration(minutes: 5)) {
+        now.difference(_lastRunAt!) < const Duration(minutes: 5)) {
       return;
     }
     if (!ref.read(isStartProvider)) return;
@@ -259,44 +271,53 @@ class WarpSpeedOptimizer {
 
     final fallbackProxy = _findFallbackProxy(targetGroup);
     _running = true;
-    _lastRunAt = DateTime.now();
+    _lastRunAt = now;
 
     try {
-      if (reason == 'manual' ||
-          reason == 'startup' ||
-          reason == 'start' ||
-          reason == 'network-change') {
-        _notify('正在优选 YouTube WARP 节点…', cacheForResume: false);
+      if (reason == 'manual') {
+        _notify('正在优选 WARP 节点…', cacheForResume: false);
       }
 
       // 1. Align TUN MTU=1280 + BBR on both Android VpnService and Desktop TUN.
       final tunUpdated = await _ensureTunOptimized(ref);
 
-      // 2. Harden active profile YAML idempotently:
-      //    - Concord WireGuard ip-stack BBR, MTU 1280, keepalive 15, overseas DNS, AWG I1
-      //    - Fix YouTube Android split-egress (youtubei.googleapis.com / GEOSITE,youtube)
-      //    - Upgrade QUIC REJECT -> REJECT-DROP
-      //    - Add DNS nameserver-policy for overseas domains
+      // 2. Harden active profile YAML idempotently (WARP BBR/MTU/DNS/AWG).
+      //    If user attached an Extend Script, only patch WARP proxy blocks so script rules stay untouched.
       final profileHardened = await _ensureProfileHardened(ref);
       if (tunUpdated || profileHardened) {
-        _notify(
-          '已自动优化传输栈：TUN MTU $targetTunMtu + BBR + YouTube 分流对齐',
-          cacheForResume: false,
-        );
+        _suppressNetworkUntil = DateTime.now().add(const Duration(seconds: 25));
+        _notify('已自动对齐传输栈：TUN MTU $targetTunMtu + BBR', cacheForResume: false);
         await Future<void>.delayed(const Duration(seconds: 2));
         if (!ref.read(isStartProvider)) return;
       }
 
-      // 3. Probe existing WARP candidates sequentially (never in parallel on the same key).
+      // 2.5 Verify local mixedPort is actually accepting connections before speed testing
+      //     (prevents false 0.00 MB/s fallback while Android first-run VPN permission dialog is pending).
+      final mixedPort = ref.read(patchClashConfigProvider).mixedPort;
+      if (!await _isLocalProxyReady(mixedPort)) {
+        commonPrint.log(
+          '[WarpOptimizer] local proxy port $mixedPort not ready yet; skipping probe',
+          logLevel: LogLevel.info,
+        );
+        return;
+      }
+
+      // 3. Probe existing WARP candidates safely (testDelay BEFORE switching live group).
       final firstPick = await _probeAndPickBestWarp(
         ref,
-        targetGroup.name,
+        targetGroup,
         warpCandidates,
+        forceSpeedTest: reason == 'manual',
       );
       if (firstPick != null) {
         _lastSelected = firstPick.name;
+        _lastVerifiedAt = DateTime.now();
+        _lastVerifiedEndpoint = firstPick.endpoint;
+        _lastVerifiedSpeedMBps = firstPick.speedMBps;
+        _lastVerifiedColo = firstPick.colo;
+        _suppressNetworkUntil = DateTime.now().add(const Duration(seconds: 20));
         _notify(
-          _formatSelectedBanner(firstPick),
+          _formatSelectedBanner(targetGroup.name, firstPick),
           level: BannerLevel.success,
         );
         return;
@@ -331,13 +352,21 @@ class WarpSpeedOptimizer {
 
           final pick = await _probeAndPickBestWarp(
             ref,
-            targetGroup.name,
+            targetGroup,
             warpCandidates,
+            forceSpeedTest: true,
           );
           if (pick != null) {
             _lastSelected = pick.name;
+            _lastVerifiedAt = DateTime.now();
+            _lastVerifiedEndpoint = pick.endpoint;
+            _lastVerifiedSpeedMBps = pick.speedMBps;
+            _lastVerifiedColo = pick.colo;
+            _suppressNetworkUntil = DateTime.now().add(
+              const Duration(seconds: 20),
+            );
             _notify(
-              _formatSelectedBanner(pick),
+              _formatSelectedBanner(targetGroup.name, pick),
               level: BannerLevel.success,
             );
             return;
@@ -360,11 +389,11 @@ class WarpSpeedOptimizer {
     }
   }
 
-  String _formatSelectedBanner(_WarpProbeResult pick) {
+  String _formatSelectedBanner(String groupName, _WarpProbeResult pick) {
     final epPart = pick.endpoint.isNotEmpty ? pick.endpoint : pick.name;
     final coloPart = pick.colo.isNotEmpty ? ' · ${pick.colo}' : '';
     final rttPart = pick.delayMs > 0 ? '${pick.delayMs}ms · ' : '';
-    return 'YouTube 出口已切至 ${pick.name} ($epPart$coloPart) · $rttPart${pick.speedMBps.toStringAsFixed(2)} MB/s';
+    return '$groupName → ${pick.name} ($epPart$coloPart) · $rttPart${pick.speedMBps.toStringAsFixed(2)} MB/s';
   }
 
   Future<bool> _ensureTunOptimized(WidgetRef ref) async {
@@ -439,9 +468,10 @@ class WarpSpeedOptimizer {
           '[WarpOptimizer] restarting Android VPN to apply MTU=$targetTunMtu + BBR',
           logLevel: LogLevel.info,
         );
-        await ref
-            .read(setupActionProvider.notifier)
-            .restartVpn((options: requested, id: runId));
+        await ref.read(setupActionProvider.notifier).restartVpn((
+          options: requested,
+          id: runId,
+        ));
       }
     } catch (e) {
       commonPrint.log(
@@ -452,22 +482,25 @@ class WarpSpeedOptimizer {
   }
 
   Future<bool> _ensureProfileHardened(WidgetRef ref) async {
-    final profileId = ref.read(currentProfileIdProvider);
+    final profile = ref.read(currentProfileProvider);
+    final profileId = profile?.id ?? ref.read(currentProfileIdProvider);
     if (profileId == null) return false;
     final profilePath = await appPath.getProfilePath(profileId.toString());
     final file = File(profilePath);
     if (!file.existsSync()) return false;
 
     final raw = await file.readAsString();
+    final hasScript = profile?.scriptId != null;
     final updated = _hardenProfileYaml(
       raw,
       preset: _awgPresets[_awgPresetIndex],
+      patchRulesAndDns: !hasScript,
     );
     if (updated == null || updated == raw) return false;
 
     await file.writeAsString(updated);
     commonPrint.log(
-      '[WarpOptimizer] hardened profile YAML (WireGuard BBR, AWG I1, YouTube rules, QUIC REJECT-DROP, DNS policy)',
+      '[WarpOptimizer] hardened profile YAML (WireGuard BBR, AWG I1${hasScript ? '' : ', YouTube rules, DNS policy'})',
       logLevel: LogLevel.info,
     );
     return ref
@@ -477,9 +510,12 @@ class WarpSpeedOptimizer {
 
   Future<_WarpProbeResult?> _probeAndPickBestWarp(
     WidgetRef ref,
-    String groupName,
-    List<String> warpCandidates,
-  ) async {
+    Group targetGroup,
+    List<String> warpCandidates, {
+    bool forceSpeedTest = false,
+  }) async {
+    final groupName = targetGroup.name;
+    final currentNow = targetGroup.now;
     final coreApi = ref.read(coreHandlerProvider).api;
     final proxiesAction = ref.read(proxiesActionProvider.notifier);
     final clashConfig = ref.read(patchClashConfigProvider);
@@ -487,7 +523,7 @@ class WarpSpeedOptimizer {
     final delayTestUrl = clashConfig.testUrl;
     final endpointMap = await _readWarpEndpointsFromProfile(ref);
 
-    // Order fresh (non-cooled-down) candidates first; keep cooled ones as fallback.
+    // Order: currently-selected WARP first (avoid unnecessary switch), then fresh, then cooled.
     final fresh = <String>[];
     final cooled = <String>[];
     for (final name in warpCandidates) {
@@ -499,21 +535,21 @@ class WarpSpeedOptimizer {
       }
     }
     final ordered = [...fresh, ...cooled];
+    if (currentNow != null && ordered.remove(currentNow)) {
+      ordered.insert(0, currentNow);
+    }
 
-    _WarpProbeResult? best;
-
-    // Probe sequentially to avoid concurrent WireGuard handshakes on the same private key.
+    // Phase 1: Measure delay directly by proxy name WITHOUT switching the live group.
+    // This guarantees dead/timed-out WARP endpoints NEVER stall live user traffic.
+    final alive = <({String name, String endpoint, int delayMs})>[];
     for (final name in ordered) {
       if (!ref.read(isStartProvider)) return null;
       final endpoint = endpointMap[name] ?? '';
       if (endpoint.isNotEmpty &&
           _isEndpointCooledDown(endpoint) &&
-          best != null) {
+          alive.isNotEmpty) {
         continue;
       }
-
-      await proxiesAction.changeProxy(groupName: groupName, proxyName: name);
-      await Future<void>.delayed(const Duration(milliseconds: 350));
 
       var delayMs = -1;
       try {
@@ -527,13 +563,9 @@ class WarpSpeedOptimizer {
         delayMs = -1;
       }
 
-      final trace = await _probeCloudflareTrace(mixedPort);
-      if (delayMs <= 0 && trace.rttMs > 0) {
-        delayMs = trace.rttMs;
-      }
-      if (delayMs <= 0 && trace.colo.isEmpty) {
+      if (delayMs <= 0) {
         commonPrint.log(
-          '[WarpOptimizer] $name ($endpoint): timed out',
+          '[WarpOptimizer] $name ($endpoint): delay timeout (skipped without switching)',
           logLevel: LogLevel.info,
         );
         if (endpoint.isNotEmpty) {
@@ -542,11 +574,62 @@ class WarpSpeedOptimizer {
         continue;
       }
 
+      alive.add((name: name, endpoint: endpoint, delayMs: delayMs));
+      if (name == currentNow && delayMs <= apacMaxRttMs) {
+        break;
+      }
+    }
+
+    if (alive.isEmpty) {
+      return null;
+    }
+
+    alive.sort((a, b) => a.delayMs.compareTo(b.delayMs));
+
+    // Fast path: if the best alive endpoint was recently verified >= 2.0 MB/s and
+    // still has low RTT, keep/select it immediately without saturating the link.
+    final top = alive.first;
+    final now = DateTime.now();
+    if (!forceSpeedTest &&
+        top.endpoint.isNotEmpty &&
+        top.endpoint == _lastVerifiedEndpoint &&
+        _lastVerifiedSpeedMBps >= minSpeedMBps &&
+        _lastVerifiedAt != null &&
+        now.difference(_lastVerifiedAt!) < _verifiedCacheTtl &&
+        top.delayMs <= apacMaxRttMs) {
+      if (currentNow != top.name) {
+        await proxiesAction.changeProxy(
+          groupName: groupName,
+          proxyName: top.name,
+        );
+      }
+      return _WarpProbeResult(
+        name: top.name,
+        endpoint: top.endpoint,
+        delayMs: top.delayMs,
+        speedMBps: _lastVerifiedSpeedMBps,
+        colo: _lastVerifiedColo,
+      );
+    }
+
+    // Phase 2: Switch to the lowest-latency alive node first so live traffic is immediately fast,
+    // then run a brief steady-state speed check to verify >= 2.0 MB/s.
+    _WarpProbeResult? best;
+    for (final item in alive) {
+      if (!ref.read(isStartProvider)) return null;
+      await proxiesAction.changeProxy(
+        groupName: groupName,
+        proxyName: item.name,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+
+      final trace = await _probeCloudflareTrace(mixedPort);
+      final effectiveDelay = item.delayMs > 0 ? item.delayMs : trace.rttMs;
       final speedMBps = await _measureSteadySpeedMBps(mixedPort);
       final candidate = _WarpProbeResult(
-        name: name,
-        endpoint: endpoint,
-        delayMs: delayMs > 0 ? delayMs : trace.rttMs,
+        name: item.name,
+        endpoint: item.endpoint,
+        delayMs: effectiveDelay,
         speedMBps: speedMBps,
         colo: trace.colo,
       );
@@ -556,8 +639,8 @@ class WarpSpeedOptimizer {
       );
 
       if (candidate.speedMBps < minSpeedMBps) {
-        if (endpoint.isNotEmpty) {
-          _markEndpointCooldown(endpoint);
+        if (item.endpoint.isNotEmpty) {
+          _markEndpointCooldown(item.endpoint);
         }
         continue;
       }
@@ -781,7 +864,8 @@ class WarpSpeedOptimizer {
     required bool useSeedFirst,
     required _AwgPreset preset,
   }) async {
-    final profileId = ref.read(currentProfileIdProvider);
+    final profile = ref.read(currentProfileProvider);
+    final profileId = profile?.id ?? ref.read(currentProfileIdProvider);
     if (profileId == null) return false;
     final profilePath = await appPath.getProfilePath(profileId.toString());
     final file = File(profilePath);
@@ -793,6 +877,7 @@ class WarpSpeedOptimizer {
       raw,
       rotateEndpoints: endpoints,
       preset: preset,
+      patchRulesAndDns: profile?.scriptId == null,
     );
     if (updated == null || updated == raw) return false;
 
@@ -810,6 +895,7 @@ class WarpSpeedOptimizer {
     String yaml, {
     List<({String ip, int port})>? rotateEndpoints,
     required _AwgPreset preset,
+    bool patchRulesAndDns = true,
   }) {
     final hadWarp = yaml.toUpperCase().contains('WARP');
     if (!hadWarp) return null;
@@ -819,8 +905,10 @@ class WarpSpeedOptimizer {
       rotateEndpoints: rotateEndpoints,
       preset: preset,
     );
-    patched = _patchRulesInYaml(patched);
-    patched = _patchDnsInYaml(patched);
+    if (patchRulesAndDns) {
+      patched = _patchRulesInYaml(patched);
+      patched = _patchDnsInYaml(patched);
+    }
     return patched;
   }
 
@@ -911,7 +999,9 @@ class WarpSpeedOptimizer {
       closeIpStackBlock(additions);
       if (!sawMtu) additions.add('${blockIndent}mtu: $targetTunMtu');
       if (!sawUdp) additions.add('${blockIndent}udp: true');
-      if (!sawKeepalive) additions.add('${blockIndent}persistent-keepalive: 15');
+      if (!sawKeepalive) {
+        additions.add('${blockIndent}persistent-keepalive: 15');
+      }
       if (!sawRemoteDns) {
         additions.add('${blockIndent}remote-dns-resolve: true');
       }
@@ -1222,7 +1312,9 @@ class WarpSpeedOptimizer {
         if (trimmed.contains('UDP') &&
             trimmed.contains('DST-PORT,443') &&
             trimmed.endsWith(',REJECT')) {
-          out.add('${line.substring(0, line.length - ',REJECT'.length)},REJECT-DROP');
+          out.add(
+            '${line.substring(0, line.length - ',REJECT'.length)},REJECT-DROP',
+          );
           continue;
         }
         // 2) Insert missing YouTube rules right before youtube.com / googlevideo.com.
@@ -1307,10 +1399,7 @@ class WarpSpeedOptimizer {
       proxyName: fallbackProxy,
     );
     _lastSelected = fallbackProxy;
-    _notify(
-      '$reason，已自动回退至 $fallbackProxy',
-      level: BannerLevel.warning,
-    );
+    _notify('$reason，已自动回退至 $fallbackProxy', level: BannerLevel.warning);
   }
 
   Group? _findTargetGroup(List<Group> groups) {
@@ -1350,11 +1439,25 @@ class WarpSpeedOptimizer {
     return null;
   }
 
+  Future<bool> _isLocalProxyReady(int port) async {
+    if (port <= 0) return false;
+    try {
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        port,
+        timeout: const Duration(milliseconds: 800),
+      );
+      socket.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<({String colo, int rttMs, bool warpOn})> _probeCloudflareTrace(
     int mixedPort,
   ) async {
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 3);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
     client.findProxy = (_) => 'PROXY 127.0.0.1:$mixedPort';
     try {
       final uri = Uri.https('speed.cloudflare.com', '/cdn-cgi/trace');

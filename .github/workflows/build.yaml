@@ -574,9 +574,9 @@ jobs:
           body: |
             FlClash WARP Auto-Optimizer (${{ github.ref_name }})
             - Windows (amd64) & Android installers
-            - Ported Lumina Android 18 APAC-first /24 WARP pools + 3 rotatable AmneziaWG presets (DNS/QUIC/junk)
-            - Concord native WireGuard BBR (`ip-stack.congestion-controller: bbr`) + TUN MTU 1280 + BBR auto-alignment
-            - 4-stream steady-state median speed probe + Cloudflare APAC Colo lock + sequential probing + 30m cooldown
-            - Auto-hardens YouTube Android split-egress (`youtubei.googleapis.com` / `GEOSITE,youtube`), QUIC `REJECT-DROP`, and DNS `nameserver-policy`
-            - Android & Windows top Banner UI notifications with tap-to-reoptimize and background-resume flush
+            - Zero-blackout startup probing: tests delay by proxy name BEFORE switching live group (dead WARP endpoints are skipped without stalling active traffic)
+            - Lightweight 2-stream 1.5s steady-state speed check + 10m verified endpoint cache + VPN-toggle debounce + local mixedPort readiness guard
+            - Respects user-attached Extend Scripts (only hardens/rotates WARP proxy blocks when a profile script is active; preserves remote subscription traffic usage bar)
+            - Ported Lumina Android 18 APAC-first /24 WARP pools + 3 rotatable AmneziaWG presets (DNS/QUIC/junk) + Concord WireGuard BBR + TUN MTU 1280 + BBR auto-alignment
+            - Includes ready-to-import Extend Script (`warp/warp-yt-tg-play.js`) and setup/troubleshooting notes (`warp/SETUP_NOTES.md`)
           prerelease: true
