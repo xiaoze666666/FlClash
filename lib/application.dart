@@ -58,7 +58,8 @@ class Application extends ConsumerStatefulWidget {
   ConsumerState<Application> createState() => ApplicationState();
 }
 
-class ApplicationState extends ConsumerState<Application> {
+class ApplicationState extends ConsumerState<Application>
+    with WidgetsBindingObserver {
   Timer? _autoUpdateProfilesTaskTimer;
   bool _preHasVpn = false;
   // Windows can only watch SIGINT and SIGHUP.
@@ -69,6 +70,7 @@ class ApplicationState extends ConsumerState<Application> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     SystemNavigator.setFrameworkHandlesBack(true);
     WidgetsBinding.instance.addPostFrameCallback((timeStamp) async {
       if (globalState.navigatorKey.currentContext != null) {
@@ -78,6 +80,16 @@ class ApplicationState extends ConsumerState<Application> {
       }
       _autoUpdateProfilesTask();
       WarpSpeedOptimizer.instance.startPeriodic(ref);
+      ref.listenManual(isStartProvider, (prev, next) {
+        if (prev == false && next == true) {
+          WarpSpeedOptimizer.instance.schedule(
+            ref,
+            reason: 'start',
+            delay: const Duration(seconds: 3),
+            force: true,
+          );
+        }
+      });
       WarpSpeedOptimizer.instance.schedule(
         ref,
         reason: 'startup',
@@ -217,7 +229,16 @@ class ApplicationState extends ConsumerState<Application> {
   }
 
   @override
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    WarpSpeedOptimizer.instance.setAppResumed(
+      state == AppLifecycleState.resumed,
+    );
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     linkManager.destroy();
     _autoUpdateProfilesTaskTimer?.cancel();
     WarpSpeedOptimizer.instance.dispose();

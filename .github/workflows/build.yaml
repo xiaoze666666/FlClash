@@ -574,5 +574,9 @@ jobs:
           body: |
             FlClash WARP Auto-Optimizer (${{ github.ref_name }})
             - Windows (amd64) & Android installers
-            - Lumina 14-pool WARP scanner (8.x/188.114.x/162.159.x) + AmneziaWG I1 iCloud mimicry + >= 2.0 MB/s speed optimizer with NoSLA fallback
+            - Ported Lumina Android 18 APAC-first /24 WARP pools + 3 rotatable AmneziaWG presets (DNS/QUIC/junk)
+            - Concord native WireGuard BBR (`ip-stack.congestion-controller: bbr`) + TUN MTU 1280 + BBR auto-alignment
+            - 4-stream steady-state median speed probe + Cloudflare APAC Colo lock + sequential probing + 30m cooldown
+            - Auto-hardens YouTube Android split-egress (`youtubei.googleapis.com` / `GEOSITE,youtube`), QUIC `REJECT-DROP`, and DNS `nameserver-policy`
+            - Android & Windows top Banner UI notifications with tap-to-reoptimize and background-resume flush
           prerelease: true
