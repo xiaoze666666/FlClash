@@ -63,7 +63,7 @@ class WarpSpeedOptimizer {
   static const Duration _warmupDuration = Duration(milliseconds: 500);
   static const Duration _sampleWindow = Duration(milliseconds: 1500);
   static const Duration _sampleTick = Duration(milliseconds: 250);
-  static const Duration delayTimeout = Duration(milliseconds: 2500);
+  static const Duration delayTimeout = Duration(milliseconds: 3800);
   static const Duration periodicInterval = Duration(minutes: 15);
   static const Duration rescanCooldown = Duration(minutes: 20);
   static const Duration _endpointCooldownTtl = Duration(minutes: 30);
@@ -96,7 +96,18 @@ class WarpSpeedOptimizer {
     '188.114.99',
   ];
 
-  static const List<int> _probePorts = [2408, 500, 1701, 4500, 854];
+  // High-pass Cloudflare WARP UDP ports weighted heavily toward 2408 (avoids carrier-dropped IPsec 500/1701/4500 on 4G/5G).
+  static const List<int> _probePorts = [
+    2408,
+    2408,
+    2408,
+    2408,
+    854,
+    859,
+    939,
+    1018,
+    2371,
+  ];
 
   // APAC Cloudflare edge IATA codes (xehn-android/engine/warp/endpoint_speed.go).
   static const Set<String> _apacColos = {
@@ -139,7 +150,8 @@ class WarpSpeedOptimizer {
 
   static const List<({String ip, int port})> _seedEndpoints = [
     (ip: '8.35.211.202', port: 2408),
-    (ip: '8.39.125.176', port: 2408),
+    (ip: '8.39.125.1', port: 2408),
+    (ip: '162.159.193.107', port: 2408),
   ];
 
   final Random _rng = Random();
@@ -269,6 +281,17 @@ class WarpSpeedOptimizer {
     final warpCandidates = _collectWarpCandidates(targetGroup);
     if (warpCandidates.isEmpty) return;
 
+    if (reason == 'network-change') {
+      // Different carrier/Wi-Fi uplink has completely different anycast routing and UDP QoS:
+      // clear previous network's cooldowns, cached verification, and reset AWG preset back to 'dns'.
+      _endpointCooldown.clear();
+      _lastVerifiedAt = null;
+      _lastVerifiedEndpoint = null;
+      _lastVerifiedSpeedMBps = 0;
+      _lastVerifiedColo = '';
+      _awgPresetIndex = 0;
+    }
+
     final fallbackProxy = _findFallbackProxy(targetGroup);
     _running = true;
     _lastRunAt = now;
@@ -324,17 +347,20 @@ class WarpSpeedOptimizer {
       }
 
       // 4. Rotate through Lumina Android 18 APAC-first /24 pools + AWG presets.
+      //    Always start Round 0 on 'dns' preset (highest pass rate on both Telecom Wi-Fi and Unicom 4G);
+      //    if all rounds fail, reset back to 'dns' + proven seeds so switching back to Wi-Fi recovers immediately.
       final canRescan =
           force ||
           _lastRescanAt == null ||
           DateTime.now().difference(_lastRescanAt!) >= rescanCooldown;
       if (canRescan) {
         _lastRescanAt = DateTime.now();
+        _awgPresetIndex = 0;
         for (var round = 0; round < 2; round++) {
-          if (round > 0) {
-            _awgPresetIndex = (_awgPresetIndex + 1) % _awgPresets.length;
-          }
-          final preset = _awgPresets[_awgPresetIndex];
+          final preset =
+              _awgPresets[round == 0
+                  ? 0
+                  : 2]; // Round 0: dns (iCloud I1), Round 1: pure junk (no I1)
           _notify(
             '当前 WARP 不达标，正在切换亚太优选池 (${round + 1}/2 · ${preset.name})…',
             cacheForResume: false,
@@ -372,6 +398,14 @@ class WarpSpeedOptimizer {
             return;
           }
         }
+        // Reset back to 'dns' preset with proven seeds so next network switch starts clean (never stuck on junk/quic).
+        _awgPresetIndex = 0;
+        await _rotateWarpEndpointsInProfile(
+          ref,
+          warpCandidates.length,
+          useSeedFirst: true,
+          preset: _awgPresets[0],
+        );
       }
 
       // 5. Fallback to VPS when no WARP meets >= 2.0 MB/s.

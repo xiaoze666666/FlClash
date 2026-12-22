@@ -49,7 +49,14 @@
   * 当检测到订阅绑定了扩展脚本时，优选器仅维护 `WARP-*` 代理块，不会篡改脚本定义的分流规则与 DNS。
 * **手动重测**：点击顶部弹出的优选结果 Banner，可随时手动触发一轮优选。
 
-### 5. Android 覆盖安装与签名说明
+### 5. 移动网络（联通 4G/5G）实测与 IPv6 / MASQUE 说明
+* **不同运营商对 Cloudflare WARP 路由差异很大**：
+  * 上海电信宽带 Wi-Fi 下，AWG IPv4（`8.35.211.x:2408` / `8.39.125.x:2408`）直连新加坡 `SIN`，实测 **`83ms` / `13–17 MB/s`**；
+  * 联通 4G（`3gnet`）下，Cloudflare 全部 IPv4 与 IPv6（`2606:4700:d0/d1` 及 `2606:4700:103/104`）均绕美西 `LAX`（`294–404ms`），实测 AWG IPv4 约 `0.41–0.55 MB/s`、MASQUE H3 IPv4 约 `0.19 MB/s`、MASQUE H3 IPv6 约 `0.30 MB/s`、MASQUE H2 TCP 约 `0.23 MB/s`，均低于 `2.0 MB/s` 流畅门槛。
+* **自动兜底策略**：切到联通 4G 后优选器会自动实测并在 2 轮不达标时无感回退到 `NoSLA-HY2-443`（实测 `174ms` / `4.62 MB/s`），同时把 WARP 种子端点和 AWG 预设重置回 `dns`；当你切回 Wi-Fi 时自动清空冷却表并在数秒内恢复 `SIN` 高速 WARP。
+* **IPv6 建议**：普通双栈网络无需手动打开 `VPN → IPv6`（实测联通 4G 下 IPv6 WARP 同样绕 `LAX` 且延迟更高）。
+
+### 6. Android 覆盖安装与签名说明
 * **GitHub Actions 发布的 APK**：若仓库未配置固定的 `KEYSTORE` Secret，每次 Actions 构建会生成临时签名，安装新版时若提示签名不一致（`INSTALL_FAILED_UPDATE_INCOMPATIBLE`），需先卸载旧版再装，或为仓库配置固定 `KEYSTORE` / `KEY_ALIAS` / `STORE_PASSWORD` / `KEY_PASSWORD` Secrets。
 * **首次安装**：启动 VPN 弹出系统「网络连接请求」时点确定授权；首次若已弹出授权框但未点击，新版优选器会自动检测本地代理端口未就绪并跳过误判，授权后正常启动即可。
 * **本地快速构建（Windows 改 Dart 调试）**：可复用同一版本预编译的 `arm64-v8a` 原生 `.so`（`libconcord.so`、`libconcord_tsnet.so`、`libcore_jni.so`、`libnative.so`）与本地固定 keystore，Windows 上加上 `-Dorg.gradle.project.kotlin.incremental=false` 避免 Kotlin 增量缓存文件锁报错，热缓存下约 1 分钟可出 APK 并 `adb install -r` 直接覆盖升级。
